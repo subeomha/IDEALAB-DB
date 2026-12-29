@@ -1,11 +1,11 @@
-# IDEA LAB DB 설치. NAS 주소와 이름을 묻고, 바로가기를 만들고, 작업표시줄에 고정한 뒤 창을 띄운다. install.cmd 가 부른다.
+# IDEA LAB DB 설치. 이 컴퓨터가 쓰던 NAS를 찾고(못 찾으면 주소를 묻고), 이름을 묻고, 바로가기를 만들고, 작업표시줄에 고정한 뒤 창을 띄운다. install.cmd 가 부른다.
 #   python -X utf8 setup.py            설치(관리자 확인 창이 한 번 뜸)
 #   python -X utf8 setup.py --host 주소 --who 이름 --no-pin --no-start      묻지 않고 설치, 고정과 창 띄우기는 뺌
 #   python -X utf8 setup.py --dry      무엇을 바꾸는지만 보여 줌
 #   python -X utf8 setup.py --undo     고정과 바로가기 되돌리기
 # 윈도에는 프로그램이 몰래 자기를 고정하는 기능이 없다. 그래서 마이크로소프트가 안내하는 작업표시줄 배치 정책을 쓴다.
 # 이미 다른 배치 정책이 있는 컴퓨터에서는 아무것도 바꾸지 않는다. 고정된 뒤에는 각자 고정을 풀 수 있다(PinGeneration).
-import sys, os, re, time, json, ctypes, pathlib, subprocess, winreg as R
+import sys, os, re, time, json, ctypes, pathlib, subprocess, threading, winreg as R
 sys.dont_write_bytecode = True; import taskbar as T, ideadb
 if sys.stdout: sys.stdout.reconfigure(encoding='utf-8')
 LINK = pathlib.Path(os.environ['APPDATA']) / 'Microsoft/Windows/Start Menu/Programs' / (T.NAME + '.lnk'); XML = pathlib.Path(os.environ['PROGRAMDATA']) / T.NAME / 'taskbar.xml'; POLICY = r'SOFTWARE\Policies\Microsoft\Windows\Explorer'
@@ -46,16 +46,23 @@ if dry:
 # ───────── NAS 주소와 이름 ─────────
 given = lambda k: sys.argv[sys.argv.index(k) + 1] if k in sys.argv and sys.argv.index(k) + 1 < len(sys.argv) else ''; old = ideadb.conf()
 if not undo:
-    ask = '--host' not in sys.argv; host = given('--host') or old.get('host', '')
+    ask = '--host' not in sys.argv; host = given('--host') or old.get('host', ''); good = lambda h: bool(re.fullmatch(r'[0-9A-Za-z][0-9A-Za-z.-]*', h)); view = lambda h: pathlib.Path('\\\\' + h + '\\' + ideadb.FIRST, '_db', 'view.json')
+    if ask:      # 네트워크 드라이브와 전에 연 네트워크 폴더의 컴퓨터 이름만 모아, 조회용 폴더가 있는 곳을 고름. 처음 보는 주소는 뒤지지 않음
+        text = b'\n'.join(subprocess.run(c, capture_output=True, creationflags=0x08000000).stdout for c in (['net', 'use'], ['reg', 'query', r'HKCU\Network', '/s', '/v', 'RemotePath'], ['reg', 'query', r'HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\MountPoints2'])).decode('mbcs', 'replace')
+        seen = list(dict.fromkeys(h.lower() for h in [host] + re.findall(r'(?:\\\\|\\##)([0-9A-Za-z][0-9A-Za-z.-]*)[\\#]', text) if good(h))); found = set()
+        jobs = [threading.Thread(target=lambda h=h: os.path.isfile(view(h)) and found.add(h), daemon=True) for h in seen]; [k.start() for k in jobs]; end = time.time() + 8; [k.join(max(0, end - time.time())) for k in jobs]      # 꺼져 있는 곳 때문에 오래 멈추지 않게 8초까지만 기다림
+        hit = [h for h in seen if h in found]; host = hit[0] if hit else host
+        if len(hit) == 1: ask = False; print('NAS 찾기: 완료(' + host + ')')
     while True:
         if ask: host = (input(f'NAS 주소{" [" + host + "]" if host else ""}: ').strip() or host).strip('\\/ ')
-        first = pathlib.Path('\\\\' + host + '\\' + ideadb.FIRST, '_db', 'view.json')
-        if re.fullmatch(r'[0-9A-Za-z][0-9A-Za-z.-]*', host) and os.path.isfile(first): break
+        first = view(host) if good(host) else None
+        if first and os.path.isfile(first): break
         print('NAS 연결 실패: ' + (host or '주소 없음'))
-        if not ask: sys.exit(1)
-        if re.fullmatch(r'[0-9A-Za-z][0-9A-Za-z.-]*', host):
+        if '--host' in sys.argv: sys.exit(1)
+        ask = True
+        if first:
             print('열린 탐색기에서 NAS 로그인 후 다시 입력'); subprocess.Popen(['explorer', '\\\\' + host])      # 로그인 창은 윈도가 띄움. 비밀번호는 이 프로그램이 받지 않음
-    name = old.get('who') or os.environ.get('USERNAME', ''); who = given('--who') or (input(f'이름(변동 기록에 표시) [{name}]: ').strip() if ask else '') or name
+    name = old.get('who') or os.environ.get('USERNAME', ''); who = given('--who') or (input(f'이름(변동 기록에 표시) [{name}]: ').strip() if '--host' not in sys.argv else '') or name
     ideadb.CONF.write_text(json.dumps(dict(old, host=host, indexes=json.loads(first.read_text(encoding='utf-8'))['indexes'], who=who, program=str(T.HERE), python=str(sys.executable)), ensure_ascii=False, indent=1), encoding='utf-8')
     n = len(ideadb.view().get('groups', [])); print(f'NAS 연결: 완료(자료 {n}건)')
 
